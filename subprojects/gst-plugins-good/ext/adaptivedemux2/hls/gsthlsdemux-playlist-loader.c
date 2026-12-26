@@ -547,8 +547,12 @@ on_download_complete (DownloadRequest * download, DownloadRequestState state,
 
   GstBuffer *buf = download_request_take_buffer (download);
 
-  /* there should be a buf if there wasn't an error (handled above) */
-  g_assert (buf);
+  if (buf == NULL) {
+    GST_WARNING_OBJECT (pl,
+        "Playlist download returned no data (HTTP status %u)",
+        download->status_code);
+    goto error_retry_out;
+  }
 
   gchar *playlist_data = gst_hls_buf_to_utf8_text (buf);
   gst_buffer_unref (buf);

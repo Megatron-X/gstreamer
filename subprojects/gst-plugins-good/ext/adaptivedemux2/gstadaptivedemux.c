@@ -3990,6 +3990,16 @@ handle_manifest_download_complete (DownloadRequest * request,
   GstBuffer *buffer;
   GstFlowReturn result;
 
+  buffer = download_request_take_buffer (request);
+
+  if (buffer == NULL) {
+    GST_ELEMENT_ERROR (demux, RESOURCE, FAILED,
+        (_("Failed to download manifest.")),
+        ("The manifest download returned no data (HTTP status %u)",
+            request->status_code));
+    return;
+  }
+
   g_free (demux->manifest_base_uri);
   g_free (demux->manifest_uri);
 
@@ -4000,12 +4010,6 @@ handle_manifest_download_complete (DownloadRequest * request,
     demux->manifest_uri = g_strdup (request->uri);
     demux->manifest_base_uri = g_strdup (request->redirect_uri);
   }
-
-  buffer = download_request_take_buffer (request);
-
-  /* We should always have a buffer since this function is the non-error
-   * callback for the download */
-  g_assert (buffer);
 
   result = klass->update_manifest_data (demux, buffer);
   gst_buffer_unref (buffer);
