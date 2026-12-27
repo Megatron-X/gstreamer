@@ -49,13 +49,13 @@ play, description="Playing will fail as souphttpsrc::retries=3 by default"
 # 1. Force HTTP 503 errors for the first media segment (chunk-stream0-00001.webm)
 # 2. The manifest download will succeed (previous errors cleared)
 # 3. dashdemux will start downloading media segments
-# 4. The first segment download will fail 3 times (adaptivedemux retry limit)
+# 4. The first segment download will fail 4 times (adaptivedemux retry limit)
 # 5. Pipeline should fail with "Fragment downloading has failed consecutive times"
 http-request,
     uri="http://127.0.0.1:$(http_server_port)/admin/status-rules",
     method=PUT,
     headers="application/json",
-    body="{\"path\": \"/chunk-stream0-00001.webm\", \"repeat\": 3, \"status_code\": 503}"
+    body="{\"path\": \"/chunk-stream0-00001.webm\", \"repeat\": 4, \"status_code\": 503}"
 
 play, description="Playing will fail as adaptivedemux retries max 3 times"
 

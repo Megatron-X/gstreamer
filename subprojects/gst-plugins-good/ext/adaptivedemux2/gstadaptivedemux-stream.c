@@ -1269,7 +1269,9 @@ on_download_error (DownloadRequest * request, DownloadRequestState state,
       }
     }
 
-    if (max_retries >= 0 && ++stream->download_error_count >= max_retries) {
+    if (max_retries >= 0 &&
+        !gst_adaptive_demux_retry_allowed (max_retries,
+            ++stream->download_error_count)) {
       /* looks like there is no way of knowing when a live stream has ended
        * Have to assume we are falling behind and cause a manifest reload */
       GST_DEBUG_OBJECT (stream, "Converting error of live stream to EOS");
