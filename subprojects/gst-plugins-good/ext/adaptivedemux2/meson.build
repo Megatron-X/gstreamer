@@ -108,6 +108,7 @@ plugin_sources += {
 
 # Used for unit tests, so need to be defined even if we skip the subdir
 adaptivedemux2_dep = dependency('', required : false)
+adaptivedemux2_test_dep = dependency('', required : false)
 
 adaptivedemux2_opt = get_option('adaptivedemux2')
 if adaptivedemux2_opt.disabled()
@@ -193,3 +194,13 @@ endif
 adaptivedemux2_dep = declare_dependency(
   include_directories : include_directories('.'),
   dependencies: adaptive_xml2_dep)
+
+if libsoup3_dep.found()
+  adaptivedemux2_test_dep = declare_dependency(
+    include_directories : include_directories('.'),
+    dependencies : [adaptive_xml2_dep, libsoup3_dep])
+elif libsoup2_dep.found()
+  adaptivedemux2_test_dep = declare_dependency(
+    include_directories : include_directories('.'),
+    dependencies : [adaptive_xml2_dep, libsoup2_dep])
+endif

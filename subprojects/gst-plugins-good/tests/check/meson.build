@@ -43,6 +43,7 @@ good_tests = [
   [ 'elements/flvdemux', get_option('flv').disabled()],
   [ 'elements/flvmux', get_option('flv').disabled()],
   [ 'elements/hlsdemux_m3u8' , not hls_dep.found() or not adaptivedemux2_dep.found(), [hls_dep, adaptivedemux2_dep] ],
+  [ 'elements/adaptivedemux2', not adaptivedemux2_dep.found() or not adaptivedemux2_test_dep.found(), [adaptivedemux2_test_dep] ],
   [ 'elements/mulawdec', get_option('law').disabled()],
   [ 'elements/mulawenc', get_option('law').disabled()],
   [ 'elements/icydemux', get_option('icydemux').disabled()],
