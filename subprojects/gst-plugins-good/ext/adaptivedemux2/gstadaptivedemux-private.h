@@ -87,6 +87,7 @@ struct _GstAdaptiveDemuxPrivate
 
   /* Async default manifest download state */
   gboolean manifest_download_in_progress;
+  DownloadRequest *manifest_download_request;
   gint manifest_update_generation;
 
   /* Count of failed manifest updates */

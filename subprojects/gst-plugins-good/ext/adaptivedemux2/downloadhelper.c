@@ -257,6 +257,30 @@ finish_transfer_task (DownloadHelper * dh, GTask * transfer_task,
       transfer_task);
 }
 
+/* Called with transfer_lock held */
+static void
+complete_pending_transfer_task (GTask * transfer_task,
+    DownloadRequestState state)
+{
+  DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+  DownloadRequest *request = transfer->request;
+
+  download_request_lock (request);
+  request->state = state;
+  /* Nonblocking requests are released by the completion callback. */
+  if (transfer->blocking)
+    request->in_use = FALSE;
+  download_request_unlock (request);
+
+  transfer->complete = TRUE;
+  if (transfer->blocking)
+    g_cond_broadcast (&transfer->cond);
+
+  g_cancellable_cancel (transfer->cancellable);
+  g_task_return_error_if_cancelled (transfer_task);
+  g_object_unref (transfer_task);
+}
+
 static gboolean
 new_read_buffer (DownloadHelperTransfer * transfer)
 {
@@ -310,14 +334,14 @@ on_read_ready (GObject * source, GAsyncResult * result, gpointer user_data)
       GST_ERROR ("Failed to read stream: %s", error->message);
       if (request->state != DOWNLOAD_REQUEST_STATE_CANCELLED)
         request->state = DOWNLOAD_REQUEST_STATE_ERROR;
-      finish_transfer_task (dh, transfer_task, error);
     } else {
       /* Ignore error from cancelled operation */
       g_error_free (error);
-      finish_transfer_task (dh, transfer_task, NULL);
+      error = NULL;
     }
     download_request_unlock (request);
 
+    finish_transfer_task (dh, transfer_task, error);
     return;
   }
 
@@ -998,6 +1022,8 @@ submit_transfer (DownloadHelper * dh, GTask * transfer_task)
     download_request_unlock (request);
 
     GST_DEBUG ("Don't submit already cancelled transfer");
+    complete_pending_transfer_task (transfer_task,
+        DOWNLOAD_REQUEST_STATE_CANCELLED);
     return;
   }
 
@@ -1129,24 +1155,13 @@ downloadhelper_stop (DownloadHelper * dh)
 
   while (1) {
     GTask *transfer_task;
-    DownloadHelperTransfer *transfer;
-    DownloadRequest *request;
 
     transfer_task = g_async_queue_try_pop (dh->transfer_requests);
     if (!transfer_task)
       break;
 
-    transfer = g_task_get_task_data (transfer_task);
-    request = transfer->request;
-
-    download_request_lock (request);
-    request->state = DOWNLOAD_REQUEST_STATE_UNSENT;
-    request->in_use = FALSE;
-    download_request_unlock (request);
-
-    g_cancellable_cancel (g_task_get_cancellable (transfer_task));
-    g_task_return_error_if_cancelled (transfer_task);
-    g_object_unref (transfer_task);
+    complete_pending_transfer_task (transfer_task,
+        DOWNLOAD_REQUEST_STATE_UNSENT);
   };
 
   for (i = 0; i < dh->active_transfers->len; i++) {
@@ -1283,7 +1298,8 @@ downloadhelper_submit_request (DownloadHelper * dh,
 
     download_request_lock (request);
     request->state = DOWNLOAD_REQUEST_STATE_UNSENT;
-    request->in_use = FALSE;
+    if (blocking)
+      request->in_use = FALSE;
     download_request_unlock (request);
 
     g_cancellable_cancel (g_task_get_cancellable (transfer_task));

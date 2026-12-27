@@ -803,6 +803,11 @@ gst_adaptive_demux_finalize (GObject * object)
 
   downloadhelper_free (demux->download_helper);
 
+  if (priv->manifest_download_request != NULL) {
+    download_request_unref (priv->manifest_download_request);
+    priv->manifest_download_request = NULL;
+  }
+
   g_rec_mutex_clear (&demux->priv->manifest_lock);
   g_mutex_clear (&demux->priv->segment_lock);
 
@@ -3162,10 +3167,17 @@ gst_adaptive_demux_start_tasks (GstAdaptiveDemux * demux)
 static void
 gst_adaptive_demux_stop_manifest_update_task (GstAdaptiveDemux * demux)
 {
+  DownloadRequest *request = demux->priv->manifest_download_request;
+
   GST_DEBUG_OBJECT (demux, "requesting stop of the manifest update task");
   demux->priv->manifest_updates_enabled = FALSE;
   g_atomic_int_inc (&demux->priv->manifest_update_generation);
   demux->priv->manifest_download_in_progress = FALSE;
+  demux->priv->manifest_download_request = NULL;
+  if (request != NULL) {
+    downloadhelper_cancel_request (demux->download_helper, request);
+    download_request_unref (request);
+  }
   if (demux->priv->manifest_updates_cb != 0) {
     gst_adaptive_demux_loop_cancel_call (demux->priv->scheduler_task,
         demux->priv->manifest_updates_cb);
@@ -4110,6 +4122,10 @@ handle_manifest_download_result (ManifestDownloadResult * result)
       g_atomic_int_get (&demux->priv->manifest_update_generation))
     goto out;
 
+  if (demux->priv->manifest_download_request != NULL) {
+    download_request_unref (demux->priv->manifest_download_request);
+    demux->priv->manifest_download_request = NULL;
+  }
   demux->priv->manifest_download_in_progress = FALSE;
 
   if (result->cancelled) {
@@ -4270,6 +4286,7 @@ gst_adaptive_demux_update_manifest_default (GstAdaptiveDemux * demux)
 
   request = download_request_new_uri (demux->manifest_uri);
   request->cookie = g_atomic_int_get (&demux->priv->manifest_update_generation);
+  demux->priv->manifest_download_request = download_request_ref (request);
 
   download_request_set_callbacks (request,
       (DownloadRequestEventCallback) handle_manifest_download_complete,
@@ -4282,6 +4299,10 @@ gst_adaptive_demux_update_manifest_default (GstAdaptiveDemux * demux)
           &error)) {
     demux->priv->manifest_download_in_progress = FALSE;
     g_atomic_int_inc (&demux->priv->manifest_update_generation);
+    if (demux->priv->manifest_download_request != NULL) {
+      download_request_unref (demux->priv->manifest_download_request);
+      demux->priv->manifest_download_request = NULL;
+    }
     if (error) {
       GST_DEBUG_OBJECT (demux, "Failed to submit manifest download: %s",
           error->message);
