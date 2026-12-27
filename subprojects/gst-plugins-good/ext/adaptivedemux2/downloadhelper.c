@@ -84,6 +84,7 @@ struct DownloadHelperTransfer
   guint64 read_position;        /* Start in bytes of the read_buffer */
 
   DownloadRequest *request;
+  guint64 download_id;
 };
 
 static void
@@ -110,11 +111,18 @@ transfer_completion_cb (gpointer src_object, GAsyncResult * res,
   DownloadHelperTransfer *transfer = g_task_get_task_data ((GTask *) res);
   DownloadRequest *request = transfer->request;
 
-  if (transfer->blocking)
-    return;
-
   download_request_lock (request);
+  if (transfer->download_id != request->download_id) {
+    download_request_unlock (request);
+    return;
+  }
+
+  if (transfer->blocking) {
+    download_request_unlock (request);
+    return;
+  }
   request->in_use = FALSE;
+
   GST_LOG ("Despatching completion for transfer %p request %p", transfer,
       request);
   download_request_despatch_completion (request);
@@ -135,6 +143,10 @@ transfer_report_progress_cb (gpointer task)
   request = transfer->request;
 
   download_request_lock (request);
+  if (transfer->download_id != request->download_id) {
+    download_request_unlock (request);
+    return FALSE;
+  }
   if (request->send_progress) {
     GST_LOG ("Despatching progress for transfer %p request %p", transfer,
         request);
@@ -224,57 +236,84 @@ transfer_task_report_progress (GTask * transfer_task)
   g_source_unref (idle_source);
 }
 
+/* Called with transfer_lock held */
+static gint
+find_active_transfer (DownloadHelper * dh, GTask * transfer_task)
+{
+  gint i;
+
+  for (i = dh->active_transfers->len - 1; i >= 0; i--) {
+    if (transfer_task == g_array_index (dh->active_transfers, GTask *, i))
+      return i;
+  }
+  return -1;
+}
+
 static void
 finish_transfer_task (DownloadHelper * dh, GTask * transfer_task,
     GError * error)
 {
-  int i;
+  GTask *completed_task = NULL;
 
   g_mutex_lock (&dh->transfer_lock);
-  for (i = dh->active_transfers->len - 1; i >= 0; i--) {
-    if (transfer_task == g_array_index (dh->active_transfers, GTask *, i)) {
-      DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+  gint i = find_active_transfer (dh, transfer_task);
+  if (i >= 0) {
+    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
 
-      transfer->complete = TRUE;
+    transfer->complete = TRUE;
 
-      if (transfer->blocking)
-        g_cond_broadcast (&transfer->cond);
+    if (transfer->blocking)
+      g_cond_broadcast (&transfer->cond);
 
-      if (error != NULL)
-        g_task_return_error (transfer_task, error);
-      else
-        g_task_return_boolean (transfer_task, TRUE);
-
-      /* This drops the task ref: */
-      g_array_remove_index_fast (dh->active_transfers, i);
-      g_mutex_unlock (&dh->transfer_lock);
-      return;
-    }
+    g_object_ref (transfer_task);
+    /* This drops the active list ref: */
+    g_array_remove_index_fast (dh->active_transfers, i);
+    completed_task = transfer_task;
   }
   g_mutex_unlock (&dh->transfer_lock);
+
+  if (completed_task != NULL) {
+    if (error != NULL)
+      g_task_return_error (completed_task, error);
+    else
+      g_task_return_boolean (completed_task, TRUE);
+    g_object_unref (completed_task);
+    return;
+  }
 
   GST_WARNING ("Did not find transfer %p in the active transfer list",
       transfer_task);
 }
 
-/* Called with transfer_lock held */
+/* Called without transfer_lock or request lock held */
 static void
 complete_pending_transfer_task (GTask * transfer_task,
-    DownloadRequestState state)
+    DownloadRequestState state, gboolean release_request)
 {
   DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
   DownloadRequest *request = transfer->request;
+  DownloadHelper *dh = transfer->dh;
 
   download_request_lock (request);
-  request->state = state;
-  /* Nonblocking requests are released by the completion callback. */
-  if (transfer->blocking)
-    request->in_use = FALSE;
-  download_request_unlock (request);
-
+  g_mutex_lock (&dh->transfer_lock);
+  if (transfer->download_id == request->download_id) {
+    if (state == DOWNLOAD_REQUEST_STATE_CANCELLED ||
+        request->state != DOWNLOAD_REQUEST_STATE_CANCELLED)
+      request->state = state;
+    /* Nonblocking asynchronous requests are released by the callback.
+     * Synchronous failures must also prevent that callback from affecting
+     * a later request. */
+    if (transfer->blocking || release_request) {
+      request->in_use = FALSE;
+      if (release_request)
+        download_request_advance_download_id (request);
+    }
+  }
   transfer->complete = TRUE;
   if (transfer->blocking)
     g_cond_broadcast (&transfer->cond);
+  g_mutex_unlock (&dh->transfer_lock);
+  download_request_unlock (request);
 
   g_cancellable_cancel (transfer->cancellable);
   g_task_return_error_if_cancelled (transfer_task);
@@ -325,6 +364,14 @@ on_read_ready (GObject * source, GAsyncResult * result, gpointer user_data)
       g_input_stream_read_all_finish (in, result, &bytes_read, &error);
 
   download_request_lock (request);
+
+  if (transfer->download_id != request->download_id) {
+    g_clear_error (&error);
+    g_free (transfer->read_buffer);
+    transfer->read_buffer = NULL;
+    download_request_unlock (request);
+    return;
+  }
 
   if (error) {
     g_free (transfer->read_buffer);
@@ -495,6 +542,11 @@ soup_msg_restarted_cb (SoupMessage * msg, gpointer user_data)
         status, redirect_uri, redirect_permanent);
 
     download_request_lock (request);
+    if (transfer->download_id != request->download_id) {
+      download_request_unlock (request);
+      g_free (redirect_uri);
+      return;
+    }
     g_free (request->redirect_uri);
     request->redirect_uri = redirect_uri;
     request->redirect_permanent = redirect_permanent;
@@ -586,6 +638,16 @@ on_file_ready (GObject * source, GAsyncResult * result, gpointer user_data)
 
   GFileInputStream *in = g_file_read_finish (transfer->file, result, &error);
   download_request_lock (request);
+
+  if (transfer->download_id != request->download_id) {
+    g_clear_error (&error);
+    g_free (transfer->read_buffer);
+    transfer->read_buffer = NULL;
+    if (in != NULL)
+      g_object_unref (in);
+    download_request_unlock (request);
+    return;
+  }
 
   if (in == NULL) {
     if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
@@ -696,6 +758,16 @@ on_request_sent (GObject * source, GAsyncResult * result, gpointer user_data)
       _soup_session_send_finish ((SoupSession *) source, result, &error);
 
   download_request_lock (request);
+
+  if (transfer->download_id != request->download_id) {
+    g_clear_error (&error);
+    g_free (transfer->read_buffer);
+    transfer->read_buffer = NULL;
+    if (in != NULL)
+      g_object_unref (in);
+    download_request_unlock (request);
+    return;
+  }
 
   if (in == NULL) {
     request->status_code = _soup_message_get_status (msg);
@@ -1010,7 +1082,7 @@ downloadhelper_add_cookie (DownloadHelper * dh, const gchar * uri,
   g_mutex_unlock (&dh->transfer_lock);
 }
 
-/* Called with the transfer lock held */
+/* Called without transfer_lock or request lock held */
 static void
 submit_transfer (DownloadHelper * dh, GTask * transfer_task)
 {
@@ -1018,12 +1090,21 @@ submit_transfer (DownloadHelper * dh, GTask * transfer_task)
   DownloadRequest *request = transfer->request;
 
   download_request_lock (request);
+  g_mutex_lock (&dh->transfer_lock);
+  if (!dh->running) {
+    g_mutex_unlock (&dh->transfer_lock);
+    download_request_unlock (request);
+    complete_pending_transfer_task (transfer_task,
+        DOWNLOAD_REQUEST_STATE_UNSENT, FALSE);
+    return;
+  }
   if (request->state == DOWNLOAD_REQUEST_STATE_CANCELLED) {
+    g_mutex_unlock (&dh->transfer_lock);
     download_request_unlock (request);
 
     GST_DEBUG ("Don't submit already cancelled transfer");
     complete_pending_transfer_task (transfer_task,
-        DOWNLOAD_REQUEST_STATE_CANCELLED);
+        DOWNLOAD_REQUEST_STATE_CANCELLED, FALSE);
     return;
   }
 
@@ -1035,6 +1116,7 @@ submit_transfer (DownloadHelper * dh, GTask * transfer_task)
       G_GINT64_FORMAT, request->uri, request->range_start, request->range_end);
 
   transfer_task_report_progress (transfer_task);
+  g_array_append_val (dh->active_transfers, transfer_task);
   download_request_unlock (request);
 
   if (transfer->is_file_transfer) {
@@ -1044,7 +1126,7 @@ submit_transfer (DownloadHelper * dh, GTask * transfer_task)
     _soup_session_send_async (dh->session, transfer->msg, transfer->cancellable,
         on_request_sent, transfer_task);
   }
-  g_array_append_val (dh->active_transfers, transfer_task);
+  g_mutex_unlock (&dh->transfer_lock);
 }
 
 /* Idle callback that submits all pending transfers */
@@ -1053,20 +1135,17 @@ submit_transfers_cb (DownloadHelper * dh)
 {
   GTask *transfer;
 
-  g_mutex_lock (&dh->transfer_lock);
-  do {
-    transfer = g_async_queue_try_pop (dh->transfer_requests);
-    if (transfer) {
-      submit_transfer (dh, transfer);
-    }
-  } while (transfer != NULL);
-
   /* FIXME: Use a PollFD like GWakeup instead? */
-  g_source_destroy (dh->transfer_requests_source);
-  g_source_unref (dh->transfer_requests_source);
-  dh->transfer_requests_source = NULL;
-
+  g_mutex_lock (&dh->transfer_lock);
+  if (dh->transfer_requests_source != NULL) {
+    g_source_destroy (dh->transfer_requests_source);
+    g_source_unref (dh->transfer_requests_source);
+    dh->transfer_requests_source = NULL;
+  }
   g_mutex_unlock (&dh->transfer_lock);
+
+  while ((transfer = g_async_queue_try_pop (dh->transfer_requests)) != NULL)
+    submit_transfer (dh, transfer);
 
   return G_SOURCE_REMOVE;
 }
@@ -1103,34 +1182,84 @@ downloadhelper_start (DownloadHelper * dh)
   return dh->running;
 }
 
+static void
+cancel_active_transfer_task (GTask * transfer_task)
+{
+  gint i;
+  DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+  DownloadRequest *request = transfer->request;
+  DownloadHelper *dh = transfer->dh;
+
+  download_request_lock (request);
+  g_mutex_lock (&dh->transfer_lock);
+  i = find_active_transfer (dh, transfer_task);
+  if (i >= 0)
+    request->state = DOWNLOAD_REQUEST_STATE_CANCELLED;
+  g_mutex_unlock (&dh->transfer_lock);
+  download_request_unlock (request);
+
+  if (i >= 0)
+    g_cancellable_cancel (transfer->cancellable);
+}
+
+static void
+complete_active_transfer_task (GTask * transfer_task)
+{
+  gint i;
+  DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+  DownloadRequest *request = transfer->request;
+  DownloadHelper *dh = transfer->dh;
+
+  download_request_lock (request);
+  g_mutex_lock (&dh->transfer_lock);
+  i = find_active_transfer (dh, transfer_task);
+  if (i >= 0) {
+    request->state = DOWNLOAD_REQUEST_STATE_CANCELLED;
+    transfer->complete = TRUE;
+    if (transfer->blocking)
+      g_cond_broadcast (&transfer->cond);
+    g_array_remove_index_fast (dh->active_transfers, i);
+  }
+  g_mutex_unlock (&dh->transfer_lock);
+  download_request_unlock (request);
+
+  if (i >= 0) {
+    g_cancellable_cancel (transfer->cancellable);
+    g_task_return_boolean (transfer_task, TRUE);
+  }
+}
+
 void
 downloadhelper_stop (DownloadHelper * dh)
 {
-  int i;
+  guint i;
   GThread *transfer_thread = NULL;
+  GTask *transfer_task = NULL;
+  GArray *active_tasks = g_array_new (FALSE, FALSE, sizeof (GTask *));
 
   GST_DEBUG ("Stopping DownloadHelper loop");
 
   g_mutex_lock (&dh->transfer_lock);
-
   dh->running = FALSE;
-
   for (i = 0; i < dh->active_transfers->len; i++) {
-    GTask *transfer_task = g_array_index (dh->active_transfers, GTask *, i);
-    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
-    g_cancellable_cancel (transfer->cancellable);
+    GTask *task = g_array_index (dh->active_transfers, GTask *, i);
+    g_object_ref (task);
+    g_array_append_val (active_tasks, task);
   }
-
   g_main_loop_quit (dh->loop);
-
   transfer_thread = dh->transfer_thread;
   dh->transfer_thread = NULL;
-
   g_mutex_unlock (&dh->transfer_lock);
 
-  if (transfer_thread != NULL) {
-    g_thread_join (transfer_thread);
+  for (i = 0; i < active_tasks->len; i++) {
+    transfer_task = g_array_index (active_tasks, GTask *, i);
+    cancel_active_transfer_task (transfer_task);
+    g_object_unref (transfer_task);
   }
+  g_array_free (active_tasks, TRUE);
+
+  if (transfer_thread != NULL)
+    g_thread_join (transfer_thread);
 
   /* Remove a stale source that would submit queued requests as transfers */
   g_mutex_lock (&dh->transfer_lock);
@@ -1151,37 +1280,24 @@ downloadhelper_stop (DownloadHelper * dh)
 
   /* The transfer thread has exited at this point - any remaining transfers are unfinished
    * and need cleaning up */
-  g_mutex_lock (&dh->transfer_lock);
+  while ((transfer_task =
+          g_async_queue_try_pop (dh->transfer_requests)) != NULL)
+    complete_pending_transfer_task (transfer_task,
+        DOWNLOAD_REQUEST_STATE_UNSENT, FALSE);
 
   while (1) {
-    GTask *transfer_task;
-
-    transfer_task = g_async_queue_try_pop (dh->transfer_requests);
-    if (!transfer_task)
+    g_mutex_lock (&dh->transfer_lock);
+    if (dh->active_transfers->len == 0) {
+      g_mutex_unlock (&dh->transfer_lock);
       break;
+    }
+    transfer_task =
+        g_object_ref (g_array_index (dh->active_transfers, GTask *, 0));
+    g_mutex_unlock (&dh->transfer_lock);
 
-    complete_pending_transfer_task (transfer_task,
-        DOWNLOAD_REQUEST_STATE_UNSENT);
-  };
-
-  for (i = 0; i < dh->active_transfers->len; i++) {
-    GTask *transfer_task = g_array_index (dh->active_transfers, GTask *, i);
-    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
-    DownloadRequest *request = transfer->request;
-
-    download_request_lock (request);
-    request->state = DOWNLOAD_REQUEST_STATE_CANCELLED;
-    download_request_unlock (request);
-
-    transfer->complete = TRUE;
-    if (transfer->blocking)
-      g_cond_broadcast (&transfer->cond);
-
-    g_task_return_boolean (transfer_task, TRUE);
+    complete_active_transfer_task (transfer_task);
+    g_object_unref (transfer_task);
   }
-
-  g_array_set_size (dh->active_transfers, 0);
-  g_mutex_unlock (&dh->transfer_lock);
 }
 
 gboolean
@@ -1193,22 +1309,25 @@ downloadhelper_submit_request (DownloadHelper * dh,
   gboolean blocking = (flags & DOWNLOAD_FLAG_BLOCKING) != 0;
   gboolean is_file_uri = FALSE;
 
+  download_request_lock (request);
+  if (request->in_use) {
+    GST_ERROR ("Request for URI %s reusing active request object",
+        request->uri);
+    download_request_unlock (request);
+    return FALSE;
+  }
+
+  request->in_use = TRUE;
+  download_request_advance_download_id (request);
+
   if (request->uri == NULL ||
       !downloadhelper_uri_scheme_allowed (dh, request->uri, &is_file_uri)) {
     GST_ERROR ("Refusing to download URI with disallowed scheme: %s",
         GST_STR_NULL (request->uri));
     g_set_error (err, GST_URI_ERROR, GST_URI_ERROR_UNSUPPORTED_PROTOCOL,
         "Download URI scheme not allowed: %s", GST_STR_NULL (request->uri));
-    download_request_lock (request);
     request->state = DOWNLOAD_REQUEST_STATE_ERROR;
-    download_request_unlock (request);
-    return FALSE;
-  }
-
-  download_request_lock (request);
-  if (request->in_use) {
-    GST_ERROR ("Request for URI %s reusing active request object",
-        request->uri);
+    request->in_use = FALSE;
     download_request_unlock (request);
     return FALSE;
   }
@@ -1220,6 +1339,7 @@ downloadhelper_submit_request (DownloadHelper * dh,
     if (flags & DOWNLOAD_FLAG_HEADERS_ONLY) {
       /* FIXME: Implement fake header only requests for file URIs? */
       GST_ERROR ("file:// URIs do not support header-only requests");
+      request->in_use = FALSE;
       download_request_unlock (request);
       return FALSE;
     }
@@ -1229,6 +1349,7 @@ downloadhelper_submit_request (DownloadHelper * dh,
     download_request_begin_download (request);
 
     transfer_task = transfer_task_new_file (dh, request, blocking);
+    download_request_lock (request);
     g_mutex_lock (&dh->transfer_lock);
   } else {
     const gchar *method =
@@ -1241,6 +1362,7 @@ downloadhelper_submit_request (DownloadHelper * dh,
           "Could not parse download URI %s", request->uri);
 
       request->state = DOWNLOAD_REQUEST_STATE_ERROR;
+      request->in_use = FALSE;
       download_request_unlock (request);
 
       return FALSE;
@@ -1272,7 +1394,8 @@ downloadhelper_submit_request (DownloadHelper * dh,
       _soup_message_headers_append (msg_headers, "Cache-Control", "max-age=0");
     }
 
-    /* Take the lock to protect header strings */
+    /* Take the locks to protect header strings */
+    download_request_lock (request);
     g_mutex_lock (&dh->transfer_lock);
 
     if (referer != NULL) {
@@ -1291,27 +1414,22 @@ downloadhelper_submit_request (DownloadHelper * dh,
         transfer_task);
   }
 
+  DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+  transfer->download_id = request->download_id;
+
   if (!dh->running) {
+    DownloadRequestState state = request->state;
+
     /* The download helper was deactivated just as we went to dispatch this request.
      * Abort and manually wake the request, as it never went in the active_transfer list */
+    if (state != DOWNLOAD_REQUEST_STATE_CANCELLED)
+      state = DOWNLOAD_REQUEST_STATE_UNSENT;
     g_mutex_unlock (&dh->transfer_lock);
-
-    download_request_lock (request);
-    request->state = DOWNLOAD_REQUEST_STATE_UNSENT;
-    if (blocking)
-      request->in_use = FALSE;
     download_request_unlock (request);
 
-    g_cancellable_cancel (g_task_get_cancellable (transfer_task));
-    g_task_return_error_if_cancelled (transfer_task);
-    g_object_unref (transfer_task);
-
+    complete_pending_transfer_task (transfer_task, state, TRUE);
     return FALSE;
   }
-
-  download_request_lock (request);
-  request->in_use = TRUE;
-  download_request_unlock (request);
 
   /* Now send the request over to the main loop for actual submission */
   GST_LOG ("Submitting transfer task %p", transfer_task);
@@ -1326,15 +1444,16 @@ downloadhelper_submit_request (DownloadHelper * dh,
   }
 
   if (blocking) {
-    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
-
     /* We need an extra ref on the task to make sure it stays alive.
      * We pushed it in the async queue, but didn't unlock yet, so while
      * we gave away our ref, the receiver can't have unreffed it */
     g_object_ref (transfer_task);
+    download_request_unlock (request);
     while (!transfer->complete)
       g_cond_wait (&transfer->cond, &dh->transfer_lock);
     g_object_unref (transfer_task);
+  } else {
+    download_request_unlock (request);
   }
 
   g_mutex_unlock (&dh->transfer_lock);
@@ -1346,33 +1465,37 @@ void
 downloadhelper_cancel_request (DownloadHelper * dh, DownloadRequest * request)
 {
   int i;
-
-  g_mutex_lock (&dh->transfer_lock);
+  GTask *transfer_task = NULL;
 
   download_request_lock (request);
-  if (!request->in_use)
-    goto out;
+  g_mutex_lock (&dh->transfer_lock);
+  if (request->in_use) {
+    GST_DEBUG ("Cancelling request for URI %s range %" G_GINT64_FORMAT " %"
+        G_GINT64_FORMAT, request->uri, request->range_start,
+        request->range_end);
 
-  GST_DEBUG ("Cancelling request for URI %s range %" G_GINT64_FORMAT " %"
-      G_GINT64_FORMAT, request->uri, request->range_start, request->range_end);
+    request->state = DOWNLOAD_REQUEST_STATE_CANCELLED;
+    for (i = dh->active_transfers->len - 1; i >= 0; i--) {
+      GTask *task = g_array_index (dh->active_transfers, GTask *, i);
+      DownloadHelperTransfer *transfer = g_task_get_task_data (task);
 
-  request->state = DOWNLOAD_REQUEST_STATE_CANCELLED;
-  for (i = dh->active_transfers->len - 1; i >= 0; i--) {
-    GTask *transfer_task = g_array_index (dh->active_transfers, GTask *, i);
-    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
-
-    if (transfer->request == request) {
-      GST_DEBUG ("Found transfer %p for request for URI %s range %"
-          G_GINT64_FORMAT " %" G_GINT64_FORMAT, transfer, request->uri,
-          request->range_start, request->range_end);
-      g_cancellable_cancel (transfer->cancellable);
-      break;
+      if (transfer->request == request) {
+        GST_DEBUG ("Found transfer %p for request for URI %s range %"
+            G_GINT64_FORMAT " %" G_GINT64_FORMAT, transfer, request->uri,
+            request->range_start, request->range_end);
+        transfer_task = g_object_ref (task);
+        break;
+      }
     }
   }
-
-out:
-  download_request_unlock (request);
   g_mutex_unlock (&dh->transfer_lock);
+  download_request_unlock (request);
+
+  if (transfer_task != NULL) {
+    DownloadHelperTransfer *transfer = g_task_get_task_data (transfer_task);
+    g_cancellable_cancel (transfer->cancellable);
+    g_object_unref (transfer_task);
+  }
 }
 
 DownloadRequest *

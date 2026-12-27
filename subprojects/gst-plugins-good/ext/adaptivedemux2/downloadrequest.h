@@ -48,7 +48,8 @@ struct _DownloadRequest
 {
   gatomicrefcount ref_count;
 
-  gboolean in_use; /* TRUE if this request is being serviced */
+  gboolean in_use; /* TRUE during submission setup and while being serviced */
+  guint64 download_id; /* Identifies the current submission, advanced at start */
   gboolean send_progress; /* TRUE if this request wants progress events */
 
   DownloadRequestState state;
@@ -110,6 +111,8 @@ void download_request_unref (DownloadRequest *request);
 
 void download_request_lock (DownloadRequest *request);
 void download_request_unlock (DownloadRequest *request);
+/* Called with the request lock held. */
+void download_request_advance_download_id (DownloadRequest *request);
 
 void download_request_despatch_progress (DownloadRequest *request);
 void download_request_despatch_completion (DownloadRequest *request);

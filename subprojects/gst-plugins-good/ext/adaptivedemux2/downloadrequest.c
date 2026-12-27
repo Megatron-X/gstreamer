@@ -213,6 +213,15 @@ download_request_unlock (DownloadRequest * request)
   g_rec_mutex_unlock (&priv->lock);
 }
 
+/* Called with the request lock held. */
+void
+download_request_advance_download_id (DownloadRequest * request)
+{
+  request->download_id++;
+  if (request->download_id == 0)
+    request->download_id++;
+}
+
 GstBuffer *
 download_request_take_buffer (DownloadRequest * request)
 {
@@ -354,6 +363,7 @@ download_request_set_uri (DownloadRequest * request, const gchar * uri,
   g_rec_mutex_lock (&priv->lock);
 
   g_assert (request->in_use == FALSE);
+  download_request_advance_download_id (request);
 
   if (request->uri != uri) {
     g_free (request->uri);
@@ -377,6 +387,7 @@ download_request_reset (DownloadRequest * request)
 
   g_rec_mutex_lock (&priv->lock);
   g_assert (request->in_use == FALSE);
+  download_request_advance_download_id (request);
   request->state = DOWNLOAD_REQUEST_STATE_UNSENT;
 
   if (request->headers) {

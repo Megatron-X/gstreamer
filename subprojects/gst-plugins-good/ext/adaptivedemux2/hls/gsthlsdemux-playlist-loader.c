@@ -83,7 +83,7 @@ static void gst_hls_demux_playlist_loader_finalize (GObject * object);
 static gboolean gst_hls_demux_playlist_loader_update (GstHLSDemuxPlaylistLoader
     * pl);
 static void start_playlist_download (GstHLSDemuxPlaylistLoader * pl,
-    GstHLSDemuxPlaylistLoaderPrivate * priv);
+    GstHLSDemuxPlaylistLoaderPrivate * priv, gboolean allow_blocking);
 
 /* Takes ownership of the loop ref */
 GstHLSDemuxPlaylistLoader *
@@ -517,7 +517,7 @@ on_download_complete (DownloadRequest * download, DownloadRequestState state,
     GST_DEBUG_OBJECT (pl,
         "Target playlist URI changed from %s to %s. Discarding download",
         priv->loading_playlist_uri, priv->target_playlist_uri);
-    start_playlist_download (pl, priv);
+    start_playlist_download (pl, priv, FALSE);
     return;
   }
 
@@ -626,7 +626,7 @@ on_download_complete (DownloadRequest * download, DownloadRequestState state,
 
       /* Delta playlist update failed. Load a full playlist */
       priv->delta_merge_failed = TRUE;
-      start_playlist_download (pl, priv);
+      start_playlist_download (pl, priv, FALSE);
       goto out;
     }
   }
@@ -649,10 +649,12 @@ on_download_complete (DownloadRequest * download, DownloadRequestState state,
   priv->loading_playlist_uri = NULL;
 
   if (gst_hls_media_playlist_is_live (playlist) || always_reload) {
-    /* Schedule the next playlist load. If we can do a blocking load,
-     * do it immediately, otherwise delayed */
-    if (playlist->can_block_reload) {
-      start_playlist_download (pl, priv);
+    if (priv->pending_cb_id != 0) {
+      start_playlist_download (pl, priv, FALSE);
+    } else if (playlist->can_block_reload && playlist->segments->len > 0) {
+      /* Let the scheduler add blocking reload parameters without blocking
+       * here. This requires a media sequence number. */
+      schedule_next_playlist_load (pl, priv, 0);
     } else {
       GstClockTime delay = get_playlist_reload_interval (pl, priv, playlist);
       schedule_next_playlist_load (pl, priv, delay);
@@ -694,7 +696,7 @@ on_download_error (DownloadRequest * download, DownloadRequestState state,
 
 static void
 start_playlist_download (GstHLSDemuxPlaylistLoader * pl,
-    GstHLSDemuxPlaylistLoaderPrivate * priv)
+    GstHLSDemuxPlaylistLoaderPrivate * priv, gboolean allow_blocking)
 {
   gboolean allow_skip = !priv->delta_merge_failed;
   const gchar *orig_uri = priv->target_playlist_uri;
@@ -752,7 +754,8 @@ start_playlist_download (GstHLSDemuxPlaylistLoader * pl,
   }
 
   /* Blocking playlist reload check */
-  if (current_playlist != NULL && current_playlist->can_block_reload) {
+  if (allow_blocking && current_playlist != NULL
+      && current_playlist->can_block_reload) {
     if (playlist_uri_change) {
       /* FIXME: We're changing playlist, but if there's a EXT-X-RENDITION-REPORT
        * for the new playlist we might be able to use it to do a blocking request */
@@ -808,7 +811,7 @@ gst_hls_demux_playlist_loader_update (GstHLSDemuxPlaylistLoader * pl)
       break;
     case PLAYLIST_LOADER_STATE_STARTING:
       if (priv->target_playlist_uri)
-        start_playlist_download (pl, priv);
+        start_playlist_download (pl, priv, TRUE);
       break;
     case PLAYLIST_LOADER_STATE_LOADING:
       /* A download is in progress, but if we reach here it's
@@ -827,11 +830,11 @@ gst_hls_demux_playlist_loader_update (GstHLSDemuxPlaylistLoader * pl)
         download_request_unref (priv->download_request);
         priv->download_request = NULL;
       }
-      start_playlist_download (pl, priv);
+      start_playlist_download (pl, priv, TRUE);
       break;
     case PLAYLIST_LOADER_STATE_WAITING:
       /* We were waiting until time to load a playlist. Load it now */
-      start_playlist_download (pl, priv);
+      start_playlist_download (pl, priv, TRUE);
       break;
   }
 
