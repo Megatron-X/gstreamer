@@ -105,6 +105,8 @@ By using the api_lock a thread is protected against other API calls.
 #include "gstadaptivedemux.h"
 #include "gstadaptivedemux-private.h"
 
+#include <math.h>
+
 #include <glib/gi18n-lib.h>
 #include <gst/base/gstadapter.h>
 #include <gst/app/gstappsrc.h>
@@ -241,6 +243,9 @@ static gboolean gst_adaptive_demux_prepare_streams (GstAdaptiveDemux * demux,
 
 static GstFlowReturn
 gst_adaptive_demux_update_manifest_default (GstAdaptiveDemux * demux);
+static gboolean gst_adaptive_demux_manifest_update_cb (GstAdaptiveDemux *
+    demux);
+static gboolean gst_adaptive_demux_manifest_retry_cb (GstAdaptiveDemux * demux);
 
 static void gst_adaptive_demux_stop_manifest_update_task (GstAdaptiveDemux *
     demux);
@@ -1614,6 +1619,7 @@ gst_adaptive_demux_reset (GstAdaptiveDemux * demux)
 
   gst_adapter_clear (demux->priv->input_adapter);
   g_atomic_int_set (&demux->priv->have_manifest, FALSE);
+  demux->priv->update_failed_count = 0;
 
   gst_segment_init (&demux->segment, GST_FORMAT_TIME);
   demux->instant_rate_multiplier = 1.0;
@@ -1775,6 +1781,8 @@ gst_adaptive_demux_handle_message (GstBin * bin, GstMessage * msg)
         break;
       }
 
+      gst_object_ref (stream);
+
       gst_message_parse_error (msg, &err, &debug);
 
       GST_WARNING_OBJECT (demux,
@@ -1794,16 +1802,23 @@ gst_adaptive_demux_handle_message (GstBin * bin, GstMessage * msg)
             &stream->last_status_code);
       }
 
+      /* Keep the stream alive and avoid deadlocks with scheduler callbacks
+       * by dropping manifest_lock before taking the scheduler lock. */
+      GST_MANIFEST_UNLOCK (demux);
+
       /* error, but ask to retry */
       if (GST_ADAPTIVE_SCHEDULER_LOCK (demux)) {
-        gst_adaptive_demux2_stream_parse_error (stream, err);
+        GST_MANIFEST_LOCK (demux);
+        if (find_stream_for_element_locked (demux,
+                GST_MESSAGE_SRC (msg)) == stream)
+          gst_adaptive_demux2_stream_parse_error (stream, err);
+        GST_MANIFEST_UNLOCK (demux);
         GST_ADAPTIVE_SCHEDULER_UNLOCK (demux);
       }
 
+      gst_object_unref (stream);
       g_error_free (err);
       g_free (debug);
-
-      GST_MANIFEST_UNLOCK (demux);
 
       gst_message_unref (msg);
       msg = NULL;
@@ -3149,6 +3164,8 @@ gst_adaptive_demux_stop_manifest_update_task (GstAdaptiveDemux * demux)
 {
   GST_DEBUG_OBJECT (demux, "requesting stop of the manifest update task");
   demux->priv->manifest_updates_enabled = FALSE;
+  g_atomic_int_inc (&demux->priv->manifest_update_generation);
+  demux->priv->manifest_download_in_progress = FALSE;
   if (demux->priv->manifest_updates_cb != 0) {
     gst_adaptive_demux_loop_cancel_call (demux->priv->scheduler_task,
         demux->priv->manifest_updates_cb);
@@ -3279,17 +3296,79 @@ gst_adaptive_demux2_stream_wants_manifest_update (GstAdaptiveDemux * demux)
   demux->priv->stream_waiting_for_manifest = TRUE;
 }
 
-static gboolean
-gst_adaptive_demux_manifest_update_cb (GstAdaptiveDemux * demux)
+static void
+gst_adaptive_demux_schedule_manifest_update (GstAdaptiveDemux * demux,
+    GSourceFunc callback, GstClockTime delay)
 {
-  GstFlowReturn ret = GST_FLOW_OK;
+  if (demux->priv->manifest_updates_cb != 0) {
+    gst_adaptive_demux_loop_cancel_call (demux->priv->scheduler_task,
+        demux->priv->manifest_updates_cb);
+    demux->priv->manifest_updates_cb = 0;
+  }
+
+  demux->priv->manifest_updates_cb =
+      gst_adaptive_demux_loop_call_delayed (demux->priv->scheduler_task,
+      delay, callback, demux, NULL);
+}
+
+static gboolean
+gst_adaptive_demux_manifest_update_failed (GstAdaptiveDemux * demux,
+    GstFlowReturn ret, gboolean download_error, guint status_code)
+{
+  gint max_retries = gst_adaptive_demux_max_retries (demux);
+  demux->priv->update_failed_count++;
+
+  if (gst_adaptive_demux_retry_allowed (max_retries,
+          demux->priv->update_failed_count)) {
+    GST_WARNING_OBJECT (demux, "Could not update the playlist, flow: %s",
+        gst_flow_get_name (ret));
+    return TRUE;
+  }
+
+  if (download_error) {
+    if (status_code > 0) {
+      GST_ELEMENT_ERROR (demux, RESOURCE, FAILED,
+          (_("Failed to download manifest.")),
+          ("Could not download manifest (HTTP status %u)", status_code));
+    } else {
+      GST_ELEMENT_ERROR (demux, RESOURCE, FAILED,
+          (_("Failed to download manifest.")), ("Could not download manifest"));
+    }
+  } else {
+    GST_ELEMENT_ERROR (demux, STREAM, FAILED,
+        (_("Internal data stream error.")), ("Could not update playlist"));
+  }
+  GST_DEBUG_OBJECT (demux, "Stopped manifest updates because of error");
+  gst_adaptive_demux_stop_manifest_update_task (demux);
+  return FALSE;
+}
+
+static void
+gst_adaptive_demux_schedule_manifest_retry (GstAdaptiveDemux * demux)
+{
+  GstAdaptiveDemuxClass *klass = GST_ADAPTIVE_DEMUX_GET_CLASS (demux);
+  GstClockTime default_delay =
+      klass->get_manifest_update_interval (demux) * GST_USECOND;
+  GstClockTime delay = gst_adaptive_demux_retry_delay (demux,
+      demux->priv->update_failed_count, default_delay);
+
+  gst_adaptive_demux_schedule_manifest_update (demux,
+      (GSourceFunc) gst_adaptive_demux_manifest_retry_cb, delay);
+}
+
+static gboolean
+gst_adaptive_demux_manifest_update_cb_internal (GstAdaptiveDemux * demux,
+    gboolean retry)
+{
+  GstAdaptiveDemuxClass *klass = GST_ADAPTIVE_DEMUX_GET_CLASS (demux);
+  GstFlowReturn ret;
   gboolean schedule_again = TRUE;
 
   GST_MANIFEST_LOCK (demux);
   demux->priv->manifest_updates_cb = 0;
 
-  /* Updating playlist only needed for live playlists */
-  if (!gst_adaptive_demux_is_live (demux)) {
+  if ((!retry && !gst_adaptive_demux_is_live (demux)) ||
+      (retry && !demux->priv->manifest_updates_enabled)) {
     GST_MANIFEST_UNLOCK (demux);
     return G_SOURCE_REMOVE;
   }
@@ -3302,7 +3381,10 @@ gst_adaptive_demux_manifest_update_cb (GstAdaptiveDemux * demux)
     return G_SOURCE_REMOVE;
   }
 
-  if (ret == GST_FLOW_OK) {
+  if (demux->priv->manifest_download_in_progress) {
+    /* The default downloader will schedule the next update on completion. */
+    schedule_again = FALSE;
+  } else if (ret == GST_FLOW_OK) {
     GST_DEBUG_OBJECT (demux, "Updated playlist successfully");
     demux->priv->update_failed_count = 0;
   } else if (ret == GST_ADAPTIVE_DEMUX_FLOW_LOST_SYNC) {
@@ -3312,31 +3394,38 @@ gst_adaptive_demux_manifest_update_cb (GstAdaptiveDemux * demux)
     /* This is not an error, we'll just try again later */
     GST_LOG_OBJECT (demux, "Manifest update returned BUSY / ongoing");
   } else {
-    demux->priv->update_failed_count++;
-
-    if (demux->priv->update_failed_count <= demux->priv->max_retries) {
-      GST_WARNING_OBJECT (demux, "Could not update the playlist, flow: %s",
-          gst_flow_get_name (ret));
-    } else {
-      GST_ELEMENT_ERROR (demux, STREAM, FAILED,
-          (_("Internal data stream error.")), ("Could not update playlist"));
-      GST_DEBUG_OBJECT (demux, "Stopped manifest updates because of error");
-      schedule_again = FALSE;
-    }
+    if (gst_adaptive_demux_manifest_update_failed (demux, ret,
+            ret == GST_FLOW_NOT_LINKED, 0))
+      gst_adaptive_demux_schedule_manifest_retry (demux);
+    schedule_again = FALSE;
   }
 
-  if (schedule_again) {
-    GstAdaptiveDemuxClass *klass = GST_ADAPTIVE_DEMUX_GET_CLASS (demux);
+  if (schedule_again && retry &&
+      (!gst_adaptive_demux_is_live (demux) ||
+          !klass->requires_periodical_playlist_update (demux)))
+    schedule_again = FALSE;
 
-    demux->priv->manifest_updates_cb =
-        gst_adaptive_demux_loop_call_delayed (demux->priv->scheduler_task,
-        klass->get_manifest_update_interval (demux) * GST_USECOND,
-        (GSourceFunc) gst_adaptive_demux_manifest_update_cb, demux, NULL);
+  if (schedule_again) {
+    gst_adaptive_demux_schedule_manifest_update (demux,
+        (GSourceFunc) gst_adaptive_demux_manifest_update_cb,
+        klass->get_manifest_update_interval (demux) * GST_USECOND);
   }
 
   GST_MANIFEST_UNLOCK (demux);
 
   return G_SOURCE_REMOVE;
+}
+
+static gboolean
+gst_adaptive_demux_manifest_update_cb (GstAdaptiveDemux * demux)
+{
+  return gst_adaptive_demux_manifest_update_cb_internal (demux, FALSE);
+}
+
+static gboolean
+gst_adaptive_demux_manifest_retry_cb (GstAdaptiveDemux * demux)
+{
+  return gst_adaptive_demux_manifest_update_cb_internal (demux, TRUE);
 }
 
 static gboolean
@@ -3982,42 +4071,85 @@ gst_adaptive_demux_get_manifest_ref_uri (GstAdaptiveDemux * d)
   return d->manifest_base_uri ? d->manifest_base_uri : d->manifest_uri;
 }
 
-static void
-handle_manifest_download_complete (DownloadRequest * request,
-    DownloadRequestState state, GstAdaptiveDemux * demux)
+typedef struct _ManifestDownloadResult
 {
-  GstAdaptiveDemuxClass *klass = GST_ADAPTIVE_DEMUX_GET_CLASS (demux);
+  GstAdaptiveDemux *demux;
   GstBuffer *buffer;
-  GstFlowReturn result;
+  gchar *uri;
+  gchar *redirect_uri;
+  guint status_code;
+  gint generation;
+  gboolean redirect_permanent;
+  gboolean cancelled;
+} ManifestDownloadResult;
 
-  buffer = download_request_take_buffer (request);
+static void
+manifest_download_result_free (ManifestDownloadResult * result)
+{
+  if (result->buffer)
+    gst_buffer_unref (result->buffer);
+  g_free (result->uri);
+  g_free (result->redirect_uri);
+  gst_object_unref (result->demux);
+  g_free (result);
+}
 
-  if (buffer == NULL) {
-    GST_ELEMENT_ERROR (demux, RESOURCE, FAILED,
-        (_("Failed to download manifest.")),
-        ("The manifest download returned no data (HTTP status %u)",
-            request->status_code));
-    return;
+static gboolean
+handle_manifest_download_result (ManifestDownloadResult * result)
+{
+  GstAdaptiveDemux *demux = result->demux;
+  GstAdaptiveDemuxClass *klass = GST_ADAPTIVE_DEMUX_GET_CLASS (demux);
+  GstFlowReturn flow;
+  gchar *old_manifest_uri;
+  gchar *old_manifest_base_uri;
+
+  GST_MANIFEST_LOCK (demux);
+
+  if (result->generation !=
+      g_atomic_int_get (&demux->priv->manifest_update_generation))
+    goto out;
+
+  demux->priv->manifest_download_in_progress = FALSE;
+
+  if (result->cancelled) {
+    if (demux->priv->manifest_updates_enabled &&
+        gst_adaptive_demux_is_live (demux) &&
+        klass->requires_periodical_playlist_update (demux)) {
+      gst_adaptive_demux_schedule_manifest_update (demux,
+          (GSourceFunc) gst_adaptive_demux_manifest_update_cb,
+          klass->get_manifest_update_interval (demux) * GST_USECOND);
+    }
+    goto out;
   }
 
-  g_free (demux->manifest_base_uri);
-  g_free (demux->manifest_uri);
+  if (result->buffer == NULL) {
+    GST_DEBUG_OBJECT (demux,
+        "Manifest download failed or returned no data (HTTP status %u)",
+        result->status_code);
+    if (gst_adaptive_demux_manifest_update_failed (demux, GST_FLOW_ERROR,
+            TRUE, result->status_code))
+      gst_adaptive_demux_schedule_manifest_retry (demux);
+    goto out;
+  }
 
-  if (request->redirect_permanent && request->redirect_uri) {
-    demux->manifest_uri = g_strdup (request->redirect_uri);
+  old_manifest_uri = demux->manifest_uri;
+  old_manifest_base_uri = demux->manifest_base_uri;
+
+  if (result->redirect_permanent && result->redirect_uri) {
+    demux->manifest_uri = g_strdup (result->redirect_uri);
     demux->manifest_base_uri = NULL;
   } else {
-    demux->manifest_uri = g_strdup (request->uri);
-    demux->manifest_base_uri = g_strdup (request->redirect_uri);
+    demux->manifest_uri = g_strdup (result->uri);
+    demux->manifest_base_uri = g_strdup (result->redirect_uri);
   }
 
-  result = klass->update_manifest_data (demux, buffer);
-  gst_buffer_unref (buffer);
+  flow = klass->update_manifest_data (demux, result->buffer);
 
-  /* FIXME: Should the manifest uri vars be reverted to original
-   * values if updating fails? */
+  if (flow == GST_FLOW_OK) {
+    g_free (old_manifest_uri);
+    g_free (old_manifest_base_uri);
+    demux->priv->update_failed_count = 0;
 
-  if (result == GST_FLOW_OK) {
     GstClockTime duration;
     /* Send an updated duration message */
     duration = klass->get_duration (demux);
@@ -4043,10 +4175,10 @@ handle_manifest_download_complete (DownloadRequest * request,
       demux->priv->stream_waiting_for_manifest = FALSE;
     }
 
-    /* If a manifest changes it's liveness or periodic updateness, we need
-     * to start/stop the manifest update task appropriately */
-    /* Keep this condition in sync with the one in
-     * gst_adaptive_demux_start_manifest_update_task()
+    /* If a manifest changes its liveness or whether it needs periodic
+     * updates, we need to start/stop the manifest update task as appropriate.
+     * Keep this condition in sync with
+     * gst_adaptive_demux_start_manifest_update_task().
      */
     if (gst_adaptive_demux_is_live (demux) &&
         klass->requires_periodical_playlist_update (demux)) {
@@ -4054,15 +4186,72 @@ handle_manifest_download_complete (DownloadRequest * request,
     } else {
       gst_adaptive_demux_stop_manifest_update_task (demux);
     }
+  } else {
+    g_free (demux->manifest_uri);
+    g_free (demux->manifest_base_uri);
+    demux->manifest_uri = old_manifest_uri;
+    demux->manifest_base_uri = old_manifest_base_uri;
+
+    if (flow == GST_FLOW_EOS) {
+      gst_adaptive_demux_stop_manifest_update_task (demux);
+    } else if (flow == GST_ADAPTIVE_DEMUX_FLOW_LOST_SYNC) {
+      gst_adaptive_demux_handle_lost_sync (demux);
+    } else if (flow == GST_ADAPTIVE_DEMUX_FLOW_BUSY) {
+      GST_LOG_OBJECT (demux, "Manifest update returned BUSY / ongoing");
+      if (gst_adaptive_demux_is_live (demux) &&
+          klass->requires_periodical_playlist_update (demux)) {
+        gst_adaptive_demux_schedule_manifest_update (demux,
+            (GSourceFunc) gst_adaptive_demux_manifest_update_cb,
+            klass->get_manifest_update_interval (demux) * GST_USECOND);
+      }
+    } else if (gst_adaptive_demux_manifest_update_failed (demux, flow,
+            FALSE, 0)) {
+      gst_adaptive_demux_schedule_manifest_retry (demux);
+    }
   }
+
+out:
+  GST_MANIFEST_UNLOCK (demux);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+queue_manifest_download_result (GstAdaptiveDemux * demux,
+    DownloadRequest * request, GstBuffer * buffer, gboolean cancelled)
+{
+  ManifestDownloadResult *result = g_new0 (ManifestDownloadResult, 1);
+
+  result->demux = gst_object_ref (demux);
+  result->buffer = buffer;
+  result->uri = g_strdup (request->uri);
+  result->redirect_uri = g_strdup (request->redirect_uri);
+  result->status_code = request->status_code;
+  result->generation = request->cookie;
+  result->redirect_permanent = request->redirect_permanent;
+  result->cancelled = cancelled;
+
+  gst_adaptive_demux_loop_call (demux->priv->scheduler_task,
+      (GSourceFunc) handle_manifest_download_result, result,
+      (GDestroyNotify) manifest_download_result_free);
+}
+
+static void
+handle_manifest_download_complete (DownloadRequest * request,
+    DownloadRequestState state, GstAdaptiveDemux * demux)
+{
+  GstBuffer *buffer = download_request_take_buffer (request);
+
+  queue_manifest_download_result (demux, request, buffer, FALSE);
 }
 
 static void
 handle_manifest_download_failure (DownloadRequest * request,
     DownloadRequestState state, GstAdaptiveDemux * demux)
 {
-  GST_FIXME_OBJECT (demux, "Manifest download failed.");
-  /* Retry or error out here */
+  gboolean cancelled = state == DOWNLOAD_REQUEST_STATE_CANCELLED ||
+      state == DOWNLOAD_REQUEST_STATE_UNSENT;
+
+  queue_manifest_download_result (demux, request, NULL, cancelled);
 }
 
 static GstFlowReturn
@@ -4072,24 +4261,35 @@ gst_adaptive_demux_update_manifest_default (GstAdaptiveDemux * demux)
   GstFlowReturn ret = GST_FLOW_OK;
   GError *error = NULL;
 
+  if (demux->priv->manifest_download_in_progress)
+    return GST_ADAPTIVE_DEMUX_FLOW_BUSY;
+
+  demux->priv->manifest_download_in_progress = TRUE;
+  g_atomic_int_inc (&demux->priv->manifest_update_generation);
+
   request = download_request_new_uri (demux->manifest_uri);
+  request->cookie = g_atomic_int_get (&demux->priv->manifest_update_generation);
 
   download_request_set_callbacks (request,
       (DownloadRequestEventCallback) handle_manifest_download_complete,
       (DownloadRequestEventCallback) handle_manifest_download_failure,
-      NULL, NULL, demux);
+      (DownloadRequestEventCallback) handle_manifest_download_failure,
+      NULL, demux);
 
   if (!downloadhelper_submit_request (demux->download_helper, NULL,
           DOWNLOAD_FLAG_COMPRESS | DOWNLOAD_FLAG_FORCE_REFRESH, request,
           &error)) {
+    demux->priv->manifest_download_in_progress = FALSE;
+    g_atomic_int_inc (&demux->priv->manifest_update_generation);
     if (error) {
-      GST_ELEMENT_WARNING (demux, RESOURCE, FAILED,
-          ("Failed to download manifest: %s", error->message), (NULL));
+      GST_DEBUG_OBJECT (demux, "Failed to submit manifest download: %s",
+          error->message);
       g_clear_error (&error);
     }
     ret = GST_FLOW_NOT_LINKED;
   }
 
+  download_request_unref (request);
   return ret;
 }
 
@@ -4108,12 +4308,7 @@ gst_adaptive_demux_update_manifest (GstAdaptiveDemux * demux)
 static gboolean
 gst_adaptive_demux2_manual_manifest_update_cb (GstAdaptiveDemux * demux)
 {
-  GST_MANIFEST_LOCK (demux);
-  demux->priv->manifest_updates_cb = 0;
-  gst_adaptive_demux_update_manifest (demux);
-  GST_MANIFEST_UNLOCK (demux);
-
-  return G_SOURCE_REMOVE;
+  return gst_adaptive_demux_manifest_update_cb_internal (demux, TRUE);
 }
 
 /* called by a subclass that needs a callback to 'update_manifest'
@@ -4129,6 +4324,9 @@ gst_adaptive_demux2_manual_manifest_update (GstAdaptiveDemux * demux)
     demux->priv->need_manual_manifest_update = TRUE;
     return;
   }
+
+  if (demux->priv->manifest_download_in_progress)
+    return;                     /* Download already pending */
 
   demux->priv->manifest_updates_cb =
       gst_adaptive_demux_loop_call (demux->priv->scheduler_task,
@@ -4293,6 +4491,12 @@ gst_adaptive_demux_max_retries (GstAdaptiveDemux * self)
   return res;
 }
 
+gboolean
+gst_adaptive_demux_retry_allowed (gint max_retries, guint error_count)
+{
+  return max_retries < 0 || error_count <= (guint) max_retries;
+}
+
 GstClockTime
 gst_adaptive_demux_retry_delay (GstAdaptiveDemux * self, gint retry,
     GstClockTime default_delay)
@@ -4304,8 +4508,10 @@ gst_adaptive_demux_retry_delay (GstAdaptiveDemux * self, gint retry,
 
   GstClockTime delay = default_delay;
   if (backoff_factor > 0) {
-    GstClockTime backoff_delay = (backoff_factor * (1 << retry)) * GST_SECOND;
-    delay = MIN (backoff_delay, (backoff_max * GST_SECOND));
+    gdouble max_delay = MIN (backoff_max,
+        (gdouble) G_MAXINT64 / GST_SECOND);
+    gdouble backoff = MIN (backoff_factor * pow (2.0, retry), max_delay);
+    delay = (GstClockTime) (backoff * GST_SECOND);
   }
 
   return delay;

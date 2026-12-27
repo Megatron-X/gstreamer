@@ -53,6 +53,7 @@ struct _DownloadRequest
 
   DownloadRequestState state;
   guint status_code; /* HTTP status code */
+  gint cookie;       /* Opaque value for the request owner */
 
   /* Request parameters */
   gchar * uri;                  /* URI of the request */

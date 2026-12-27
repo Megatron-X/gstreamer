@@ -1285,7 +1285,9 @@ on_download_error (DownloadRequest * request, DownloadRequestState state,
     return;
   } else {
     /* retry same segment */
-    if (max_retries >= 0 && ++stream->download_error_count > max_retries) {
+    if (max_retries >= 0 &&
+        !gst_adaptive_demux_retry_allowed (max_retries,
+            ++stream->download_error_count)) {
       gst_adaptive_demux2_stream_error (stream);
       return;
     }
@@ -2053,7 +2055,9 @@ gst_adaptive_demux2_stream_load_a_fragment (GstAdaptiveDemux2Stream * stream)
       if (ret <= GST_FLOW_ERROR) {
         GST_WARNING_OBJECT (demux, "Error while downloading fragment");
         gint max_retries = gst_adaptive_demux_max_retries (demux);
-        if (max_retries >= 0 && ++stream->download_error_count > max_retries) {
+        if (max_retries >= 0 &&
+            !gst_adaptive_demux_retry_allowed (max_retries,
+                ++stream->download_error_count)) {
           gst_adaptive_demux2_stream_error (stream);
           return FALSE;
         }

@@ -471,7 +471,9 @@ handle_download_error (GstHLSDemuxPlaylistLoader * pl,
     GstHLSDemuxPlaylistLoaderPrivate * priv)
 {
   gint max_retries = gst_adaptive_demux_max_retries (priv->demux);
-  if (max_retries >= 0 && ++priv->download_error_count > max_retries) {
+  if (max_retries >= 0 &&
+      !gst_adaptive_demux_retry_allowed (max_retries,
+          ++priv->download_error_count)) {
     GST_DEBUG_OBJECT (pl,
         "Reached %d download failures on URI %s. Reporting the failure",
         priv->download_error_count, priv->loading_playlist_uri);

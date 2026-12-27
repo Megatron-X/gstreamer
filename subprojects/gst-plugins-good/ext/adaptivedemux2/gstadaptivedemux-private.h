@@ -85,8 +85,12 @@ struct _GstAdaptiveDemuxPrivate
   gboolean manifest_updates_enabled;
   gboolean need_manual_manifest_update;
 
+  /* Async default manifest download state */
+  gboolean manifest_download_in_progress;
+  gint manifest_update_generation;
+
   /* Count of failed manifest updates */
-  gint update_failed_count;
+  guint update_failed_count;
 
   guint32 segment_seqnum;       /* protected by manifest_lock */
 
