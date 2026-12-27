@@ -471,9 +471,11 @@ handle_download_error (GstHLSDemuxPlaylistLoader * pl,
     GstHLSDemuxPlaylistLoaderPrivate * priv)
 {
   gint max_retries = gst_adaptive_demux_max_retries (priv->demux);
+  gboolean retry_exhausted = FALSE;
   if (max_retries >= 0 &&
       !gst_adaptive_demux_retry_allowed (max_retries,
           ++priv->download_error_count)) {
+    retry_exhausted = TRUE;
     GST_DEBUG_OBJECT (pl,
         "Reached %d download failures on URI %s. Reporting the failure",
         priv->download_error_count, priv->loading_playlist_uri);
@@ -484,7 +486,7 @@ handle_download_error (GstHLSDemuxPlaylistLoader * pl,
   /* The error callback may have provided a new playlist to load, which
    * will have scheduled a state update immediately. In that case,
    * don't trigger our own delayed retry */
-  if (priv->pending_cb_id == 0) {
+  if (!retry_exhausted && priv->pending_cb_id == 0) {
     GstClockTime delay =
         gst_adaptive_demux_retry_delay (priv->demux, priv->download_error_count,
         100 * GST_MSECOND);
@@ -682,7 +684,7 @@ on_download_error (DownloadRequest * download, DownloadRequestState state,
   }
 
   GST_WARNING_OBJECT (pl,
-      "Couldn't retrieve playlist, got HTTP status code %d",
+      "Couldn't retrieve playlist, got HTTP status code %u",
       download->status_code);
 
   handle_download_error (pl, priv);
