@@ -472,12 +472,14 @@ handle_download_error (GstHLSDemuxPlaylistLoader * pl,
 {
   gint max_retries = gst_adaptive_demux_max_retries (priv->demux);
   gboolean retry_exhausted = FALSE;
+  if (priv->download_error_count < G_MAXUINT)
+    priv->download_error_count++;
   if (max_retries >= 0 &&
       !gst_adaptive_demux_retry_allowed (max_retries,
-          ++priv->download_error_count)) {
+          priv->download_error_count)) {
     retry_exhausted = TRUE;
     GST_DEBUG_OBJECT (pl,
-        "Reached %d download failures on URI %s. Reporting the failure",
+        "Reached %u download failures on URI %s. Reporting the failure",
         priv->download_error_count, priv->loading_playlist_uri);
     if (priv->error_cb)
       priv->error_cb (pl, priv->loading_playlist_uri, priv->userdata);
@@ -487,8 +489,8 @@ handle_download_error (GstHLSDemuxPlaylistLoader * pl,
    * will have scheduled a state update immediately. In that case,
    * don't trigger our own delayed retry */
   if (!retry_exhausted && priv->pending_cb_id == 0) {
-    GstClockTime delay =
-        gst_adaptive_demux_retry_delay (priv->demux, priv->download_error_count,
+    GstClockTime delay = gst_adaptive_demux_retry_delay (priv->demux,
+        MIN (priv->download_error_count, (guint) G_MAXINT),
         100 * GST_MSECOND);
     GST_DEBUG_OBJECT (pl,
         "Scheduling delayed next playlist download in %" GST_TIMEP_FORMAT,

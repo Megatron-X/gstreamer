@@ -3316,7 +3316,8 @@ gst_adaptive_demux_manifest_update_failed (GstAdaptiveDemux * demux,
     GstFlowReturn ret, gboolean download_error, guint status_code)
 {
   gint max_retries = gst_adaptive_demux_max_retries (demux);
-  demux->priv->update_failed_count++;
+  if (demux->priv->update_failed_count < G_MAXUINT)
+    demux->priv->update_failed_count++;
 
   if (gst_adaptive_demux_retry_allowed (max_retries,
           demux->priv->update_failed_count)) {
@@ -3350,7 +3351,7 @@ gst_adaptive_demux_schedule_manifest_retry (GstAdaptiveDemux * demux)
   GstClockTime default_delay =
       klass->get_manifest_update_interval (demux) * GST_USECOND;
   GstClockTime delay = gst_adaptive_demux_retry_delay (demux,
-      demux->priv->update_failed_count, default_delay);
+      MIN (demux->priv->update_failed_count, (guint) G_MAXINT), default_delay);
 
   gst_adaptive_demux_schedule_manifest_update (demux,
       (GSourceFunc) gst_adaptive_demux_manifest_retry_cb, delay);

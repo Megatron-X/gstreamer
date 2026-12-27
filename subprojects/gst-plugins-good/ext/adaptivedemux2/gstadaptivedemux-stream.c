@@ -1220,7 +1220,7 @@ on_download_error (DownloadRequest * request, DownloadRequestState state,
   live = gst_adaptive_demux_is_live (demux);
 
   GST_DEBUG_OBJECT (stream,
-      "Download finished with error, request state %d http status %u, dc %d "
+      "Download finished with error, request state %d http status %u, dc %u "
       "live %d retried %d",
       request->state, last_status_code,
       stream->download_error_count, live, stream->download_error_retry);
@@ -1269,9 +1269,11 @@ on_download_error (DownloadRequest * request, DownloadRequestState state,
       }
     }
 
+    if (stream->download_error_count < G_MAXUINT)
+      stream->download_error_count++;
     if (max_retries >= 0 &&
         !gst_adaptive_demux_retry_allowed (max_retries,
-            ++stream->download_error_count)) {
+            stream->download_error_count)) {
       /* looks like there is no way of knowing when a live stream has ended
        * Have to assume we are falling behind and cause a manifest reload */
       GST_DEBUG_OBJECT (stream, "Converting error of live stream to EOS");
@@ -1287,9 +1289,11 @@ on_download_error (DownloadRequest * request, DownloadRequestState state,
     return;
   } else {
     /* retry same segment */
+    if (stream->download_error_count < G_MAXUINT)
+      stream->download_error_count++;
     if (max_retries >= 0 &&
         !gst_adaptive_demux_retry_allowed (max_retries,
-            ++stream->download_error_count)) {
+            stream->download_error_count)) {
       gst_adaptive_demux2_stream_error (stream);
       return;
     }
@@ -1300,11 +1304,11 @@ again:
   /* wait a short time in case the server needs a bit to recover */
   g_assert (stream->pending_cb_id == 0);
 
-  GstClockTime delay =
-      gst_adaptive_demux_retry_delay (demux, stream->download_error_count,
+  GstClockTime delay = gst_adaptive_demux_retry_delay (demux,
+      MIN (stream->download_error_count, (guint) G_MAXINT),
       10 * GST_MSECOND);
   GST_DEBUG_OBJECT (stream,
-      "Scheduling delayed reload_manifest_cb() %d call in %" GST_TIMEP_FORMAT,
+      "Scheduling delayed reload_manifest_cb() %u call in %" GST_TIMEP_FORMAT,
       stream->download_error_count, &delay);
   stream->pending_cb_id =
       gst_adaptive_demux_loop_call_delayed (demux->priv->scheduler_task, delay,
@@ -2057,9 +2061,11 @@ gst_adaptive_demux2_stream_load_a_fragment (GstAdaptiveDemux2Stream * stream)
       if (ret <= GST_FLOW_ERROR) {
         GST_WARNING_OBJECT (demux, "Error while downloading fragment");
         gint max_retries = gst_adaptive_demux_max_retries (demux);
+        if (stream->download_error_count < G_MAXUINT)
+          stream->download_error_count++;
         if (max_retries >= 0 &&
             !gst_adaptive_demux_retry_allowed (max_retries,
-                ++stream->download_error_count)) {
+                stream->download_error_count)) {
           gst_adaptive_demux2_stream_error (stream);
           return FALSE;
         }
@@ -2081,7 +2087,8 @@ gst_adaptive_demux2_stream_load_a_fragment (GstAdaptiveDemux2Stream * stream)
         }
 
         GstClockTime delay = gst_adaptive_demux_retry_delay (stream->demux,
-            stream->download_error_count, stream->fragment.duration / 2);
+            MIN (stream->download_error_count, (guint) G_MAXINT),
+            stream->fragment.duration / 2);
         GST_DEBUG_OBJECT (stream,
             "Scheduling delayed reload_manifest_cb() call in %"
             GST_TIMEP_FORMAT, &delay);
