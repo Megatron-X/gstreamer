@@ -369,10 +369,19 @@ gst_mss_manifest_new (GstBuffer * data)
 
   manifest->xml = xmlReadMemory ((const gchar *) mapinfo.data,
       mapinfo.size, "manifest", NULL, 0);
-  root = manifest->xmlrootnode = xmlDocGetRootElement (manifest->xml);
-  if (root == NULL) {
-    GST_WARNING ("No root node ! Invalid manifest");
+  if (manifest->xml == NULL) {
+    GST_WARNING ("Invalid MSS manifest XML");
     gst_mss_manifest_free (manifest);
+    gst_buffer_unmap (data, &mapinfo);
+    return NULL;
+  }
+
+  root = manifest->xmlrootnode = xmlDocGetRootElement (manifest->xml);
+  if (root == NULL || root->type != XML_ELEMENT_NODE
+      || strcmp ((const char *) root->name, "SmoothStreamingMedia") != 0) {
+    GST_WARNING ("Invalid MSS manifest XML");
+    gst_mss_manifest_free (manifest);
+    gst_buffer_unmap (data, &mapinfo);
     return NULL;
   }
 
@@ -460,7 +469,8 @@ gst_mss_manifest_free (GstMssManifest * manifest)
     g_string_free (manifest->protection_system_id, TRUE);
   xmlFree (manifest->protection_data);
 
-  xmlFreeDoc (manifest->xml);
+  if (manifest->xml != NULL)
+    xmlFreeDoc (manifest->xml);
   g_free (manifest);
 }
 
@@ -1384,24 +1394,34 @@ gst_mss_manifest_reload_fragments_from_xml (GstMssManifest * manifest,
   }
 }
 
-void
+gboolean
 gst_mss_manifest_reload_fragments (GstMssManifest * manifest, GstBuffer * data)
 {
-  xmlDocPtr xml;
+  xmlDocPtr xml = NULL;
   xmlNodePtr root;
   GstMapInfo info;
+  gboolean ret = FALSE;
 
   gst_buffer_map (data, &info, GST_MAP_READ);
 
   xml = xmlReadMemory ((const gchar *) info.data,
       info.size, "manifest", NULL, 0);
+  if (xml == NULL)
+    goto out;
+
   root = xmlDocGetRootElement (xml);
+  if (root == NULL || root->type != XML_ELEMENT_NODE
+      || strcmp ((const char *) root->name, "SmoothStreamingMedia") != 0)
+    goto out;
 
   gst_mss_manifest_reload_fragments_from_xml (manifest, root);
+  ret = TRUE;
 
-  xmlFreeDoc (xml);
-
+out:
+  if (xml != NULL)
+    xmlFreeDoc (xml);
   gst_buffer_unmap (data, &info);
+  return ret;
 }
 
 gboolean

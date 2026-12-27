@@ -685,9 +685,10 @@ gst_mss_demux_update_manifest_data (GstAdaptiveDemux * demux,
 {
   GstMssDemux *mssdemux = GST_MSS_DEMUX_CAST (demux);
 
-  gst_mss_demux_update_base_url (mssdemux);
+  if (!gst_mss_manifest_reload_fragments (mssdemux->manifest, buffer))
+    return GST_FLOW_ERROR;
 
-  gst_mss_manifest_reload_fragments (mssdemux->manifest, buffer);
+  gst_mss_demux_update_base_url (mssdemux);
   return GST_FLOW_OK;
 }
 

@@ -51,7 +51,7 @@ guint64 gst_mss_manifest_get_current_bitrate (GstMssManifest * manifest);
 gboolean gst_mss_manifest_is_live (GstMssManifest * manifest);
 gint64 gst_mss_manifest_get_dvr_window_length (GstMssManifest * manifest);
 gint gst_mss_manifest_get_look_ahead_fragments_count (GstMssManifest * manifest);
-void gst_mss_manifest_reload_fragments (GstMssManifest * manifest, GstBuffer * data);
+gboolean gst_mss_manifest_reload_fragments (GstMssManifest * manifest, GstBuffer * data);
 GstClockTime gst_mss_manifest_get_min_fragment_duration (GstMssManifest * manifest);
 const gchar * gst_mss_manifest_get_protection_system_id (GstMssManifest * manifest);
 const gchar * gst_mss_manifest_get_protection_data (GstMssManifest * manifest);
