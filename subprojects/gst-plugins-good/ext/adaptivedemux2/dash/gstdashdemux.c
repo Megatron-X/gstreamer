@@ -2615,6 +2615,14 @@ gst_dash_demux_update_manifest_data (GstAdaptiveDemux * demux,
       return GST_FLOW_ERROR;
     }
 
+    if (g_list_length (demux->input_period->streams) !=
+        g_list_length (new_client->active_streams)) {
+      GST_ERROR_OBJECT (demux, "Stream count changed in manifest update");
+      gst_mpd_client2_free (new_client);
+      gst_buffer_unmap (buffer, &mapinfo);
+      return GST_FLOW_EOS;
+    }
+
     /* update the streams to preserve the current representation if there is one,
      * and to play from the next segment */
     for (iter = demux->input_period->streams, streams_iter =
@@ -2690,7 +2698,14 @@ gst_dash_demux_update_manifest_data (GstAdaptiveDemux * demux,
             demux->segment.rate >= 0, 0, ts, NULL);
       }
 
-      demux_stream->active_stream = new_stream;
+    }
+
+    /* Update the borrowed pointers only after every update succeeds. */
+    for (iter = demux->input_period->streams, streams_iter =
+        new_client->active_streams; iter && streams_iter;
+        iter = g_list_next (iter), streams_iter = g_list_next (streams_iter)) {
+      GstDashDemux2Stream *demux_stream = iter->data;
+      demux_stream->active_stream = streams_iter->data;
     }
 
     gst_mpd_client2_free (dashdemux->client);
